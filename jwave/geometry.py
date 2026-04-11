@@ -53,13 +53,15 @@ class Medium(Module):
     density: Union[Array, Field, float]
     attenuation: Union[Array, Field, float]
     pml_size: float = eqx.field(default=20.0, static=True)
+    alpha_power: float = eqx.field(default=2.0, static=True)
 
     def __init__(self,
                  domain: Domain,
                  sound_speed: Union[Array, Field, float] = 1.0,
                  density: Union[Array, Field, float] = 1.0,
                  attenuation: Union[Array, Field, float] = 1.0,
-                 pml_size: float = 20.0):
+                 pml_size: float = 20.0,
+                 alpha_power: float = 2.0):
         self.domain = domain
 
         # Check if any input is an Array and none are subclasses of Field
@@ -98,6 +100,7 @@ class Medium(Module):
 
         # Other parameters
         self.pml_size = pml_size
+        self.alpha_power = alpha_power
 
     def __check_init__(self):
         # Check that all domains are the same

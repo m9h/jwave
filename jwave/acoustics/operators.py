@@ -238,9 +238,23 @@ def laplacian_with_pml(u: FourierSeries,
 def wavevector(u: Field, medium: Medium, *, omega=1.0, params=None) -> Field:
     r"""Wavevector operator for a generic `Field`.
 
+    Computes the complex wavenumber squared including attenuation:
+
+    .. math::
+        k^2 = \left(\frac{\omega}{c}\right)^2
+              + 2j\,\omega^{y+1}\,\alpha_{\mathrm{Np}}\,/\,c
+
+    where *y* is ``medium.alpha_power`` (the frequency power law exponent)
+    and :math:`\alpha_{\mathrm{Np}}` is the attenuation converted from
+    dB/cm/MHz\ :sup:`y` to nepers via :func:`db2neper`.
+
+    The default ``alpha_power=2.0`` recovers the thermoviscous (Stokes)
+    model exact for simple fluids.  For biological tissue, ``alpha_power``
+    values of 0.9--1.1 match the empirical power law used by k-Wave.
+
     Args:
       u (Field): Complex field.
-      medium (Medium): Medium object. Contains the value for `\alpha_0` and `c_0`.
+      medium (Medium): Medium object.
       omega (float): Angular frequency.
       params (None, optional): Parameters for the operator.
 
@@ -249,9 +263,10 @@ def wavevector(u: Field, medium: Medium, *, omega=1.0, params=None) -> Field:
     """
     c = medium.sound_speed
     alpha = medium.attenuation
-    trans_fun = lambda x: db2neper(x, 2.0)
+    y = medium.alpha_power
+    trans_fun = lambda x: db2neper(x, y)
     alpha = compose(alpha)(trans_fun)
-    k_mod = (omega / c)**2 + 2j * (omega**3) * alpha / c
+    k_mod = (omega / c)**2 + 2j * (omega**(y + 1)) * alpha / c
     return u * k_mod
 
 
