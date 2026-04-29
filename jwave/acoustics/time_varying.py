@@ -281,6 +281,109 @@ def mass_conservation_rhs(
     return update
 
 
+def _has_attenuation(medium: Medium) -> bool:
+    """Return True if medium specifies a non-zero attenuation field."""
+    alpha = medium.attenuation
+    # Field-typed attenuation always considered active (the user passed
+    # something non-trivial); scalar attenuation must be strictly > 0.
+    if isinstance(alpha, Field):
+        return True
+    try:
+        return float(alpha) != 0.0
+    except (TypeError, ValueError):
+        return True  # tracer / weird type — assume active
+
+
+def apply_absorption_fourier(
+    p: FourierSeries,
+    medium: Medium,
+    dt: float,
+) -> FourierSeries:
+    r"""Apply power-law absorption to the pressure field in a single timestep.
+
+    Implements forward-Euler integration of the absorption term
+
+    .. math::
+        \frac{\partial p}{\partial t}\supset
+            -\alpha_0\,c^{y+1}\,(-\nabla^2)^{y/2}\,p
+
+    where :math:`\alpha(\omega) = \alpha_0\,\omega^y` is the empirical
+    Np/m attenuation per unit distance, and the spectral factor
+    :math:`(-\nabla^2)^{y/2}` injects the :math:`|k|^y` mode-dependent
+    decay rate. A single-frequency plane wave :math:`p\propto
+    \exp(i(\mathbf{k\cdot x}-\omega t))` traversing a homogeneous
+    medium decays per metre at rate :math:`\alpha(\omega)` — matching
+    the frequency-domain ``wavevector`` operator's ``Im(k)`` to leading
+    order in :math:`\alpha`.
+
+    This is the absorption-only variant; phase-velocity dispersion
+    (Kramers–Kronig) is supplied at the constitutive layer via a
+    frequency-dependent ``sound_speed``. Per Treeby & Cox 2010, adding
+    a ``L_η ∂p/∂t`` companion term recovers exact K-K consistency in
+    the solver — left as a follow-up.
+
+    Compared to Treeby & Cox 2010 eq 11, this form
+
+    - drops the ``1 / sin(π y / 2)`` pole (so it's defined at y = 2)
+    - replaces ``(-∇²)^((y+1)/2)`` with ``(-∇²)^(y/2)`` (one less
+      derivative; the missing factor is supplied by the ``c`` factor)
+
+    The two forms agree on dispersionless plane-wave decay rate; they
+    differ in the spatial coupling for heterogeneous c.
+
+    No-ops if ``medium.attenuation`` is zero or unset.
+
+    Args:
+      p: pressure field (FourierSeries, single-channel).
+      medium: medium with ``attenuation``, ``sound_speed``, ``alpha_power``.
+      dt: time step (seconds).
+
+    Returns:
+      Updated pressure field with the per-step absorption increment.
+    """
+    if not _has_attenuation(medium):
+        return p
+
+    y = float(medium.alpha_power)
+    domain = p.domain
+    p_arr = p.params[..., 0]
+
+    c = medium.sound_speed
+    c_arr = c.params[..., 0] if isinstance(c, Field) else jnp.full(domain.N, float(c))
+
+    alpha = medium.attenuation
+    a_db = (
+        alpha.params[..., 0]
+        if isinstance(alpha, Field)
+        else jnp.full(domain.N, float(alpha))
+    )
+
+    # α₀ = α(ω) / ω^y, with α(ω) the spatial-decay coefficient in Np/m.
+    # Convert dB/cm/MHz^y → Np·m⁻¹·(rad/s)⁻ʸ.  k-Wave / j-Wave convention.
+    NP_PER_DB_PER_M = 100.0 / 8.685889638
+    omega_ref = 2.0 * jnp.pi * 1.0e6  # rad/s at 1 MHz
+    alpha_0 = a_db * NP_PER_DB_PER_M / (omega_ref ** y)
+
+    # Per-time absorption coefficient = c · α(ω) when ω = c|k|.
+    # In real space this is α₀ · c^(y+1) · (-∇²)^(y/2).
+    decay_prefactor = alpha_0 * (c_arr ** (y + 1.0))
+
+    # Fractional Laplacian (-∇²)^(y/2) via the full FFT.
+    k_vec = [
+        jnp.fft.fftfreq(n, dx) * 2.0 * jnp.pi
+        for n, dx in zip(domain.N, domain.dx)
+    ]
+    K = jnp.stack(jnp.meshgrid(*k_vec, indexing="ij"))
+    k_mag = jnp.sqrt(jnp.sum(K ** 2, axis=0))
+
+    Fp = jnp.fft.fftn(p_arr)
+    fract_lap = jnp.real(jnp.fft.ifftn(Fp * (k_mag ** y)))
+
+    delta_p = -dt * decay_prefactor * fract_lap
+    new_arr = (p_arr + delta_p)[..., jnp.newaxis]
+    return p.replace_params(new_arr)
+
+
 @operator
 def pressure_from_density(rho: Field, medium: Medium, *, params=None) -> Field:
     r"""Calculate pressure from acoustic density given by the raw output of the
@@ -637,6 +740,8 @@ def simulate_wave_propagation(
         rho = pml_rho * (pml_rho * rho + dt * drho)
 
         p = pressure_from_density(rho, medium)
+        # Treeby-Cox 2010 power-law absorption (no-op if attenuation==0)
+        p = apply_absorption_fourier(p, medium, dt)
         return [p, u, rho], sensors(p, u, rho)
 
     # Define the scanning function according to the checkpoint type
