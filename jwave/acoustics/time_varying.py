@@ -294,62 +294,78 @@ def _has_attenuation(medium: Medium) -> bool:
         return True  # tracer / weird type — assume active
 
 
-def apply_absorption_fourier(
-    p: FourierSeries,
+def absorbing_pressure_from_density(
+    rho: FourierSeries,
+    u: FourierSeries,
     medium: Medium,
-    dt: float,
+    *,
+    c_ref,
+    dt,
+    params=None,
 ) -> FourierSeries:
-    r"""Apply power-law absorption to the pressure field in a single timestep.
+    r"""Treeby & Cox (2010) power-law-absorbing equation of state.
 
-    Implements forward-Euler integration of the absorption term
+    Replaces the lossless ``p = c0**2 * sum(rho)`` constitutive relation with
+    the fractional-Laplacian power-law-loss form (JASA 127(5):2741, eq. 11),
+    discretised exactly as k-Wave's ``kspaceFirstOrder`` pressure update:
 
     .. math::
-        \frac{\partial p}{\partial t}\supset
-            -\alpha_0\,c^{y+1}\,(-\nabla^2)^{y/2}\,p
+        p = c_0^2\Big(\rho
+            + \tau\,(-\nabla^2)^{(y-2)/2}\,[\rho_0\,\nabla\!\cdot\!\mathbf u]
+            - \eta\,(-\nabla^2)^{(y-1)/2}\,\rho\Big)
 
-    where :math:`\alpha(\omega) = \alpha_0\,\omega^y` is the empirical
-    Np/m attenuation per unit distance, and the spectral factor
-    :math:`(-\nabla^2)^{y/2}` injects the :math:`|k|^y` mode-dependent
-    decay rate. A single-frequency plane wave :math:`p\propto
-    \exp(i(\mathbf{k\cdot x}-\omega t))` traversing a homogeneous
-    medium decays per metre at rate :math:`\alpha(\omega)` — matching
-    the frequency-domain ``wavevector`` operator's ``Im(k)`` to leading
-    order in :math:`\alpha`.
+    with absorption / dispersion coefficients
 
-    This is the absorption-only variant; phase-velocity dispersion
-    (Kramers–Kronig) is supplied at the constitutive layer via a
-    frequency-dependent ``sound_speed``. Per Treeby & Cox 2010, adding
-    a ``L_η ∂p/∂t`` companion term recovers exact K-K consistency in
-    the solver — left as a follow-up.
+    .. math::
+        \tau = -2\,\alpha_0\,c_0^{\,y-1},\qquad
+        \eta =  2\,\alpha_0\,c_0^{\,y}\,\tan(\pi y/2),
 
-    Compared to Treeby & Cox 2010 eq 11, this form
+    where :math:`\alpha(\omega)=\alpha_0\,\omega^y` is the Np/m spatial
+    attenuation and :math:`y=` ``medium.alpha_power``.
 
-    - drops the ``1 / sin(π y / 2)`` pole (so it's defined at y = 2)
-    - replaces ``(-∇²)^((y+1)/2)`` with ``(-∇²)^(y/2)`` (one less
-      derivative; the missing factor is supplied by the ``c`` factor)
+    **Why this and not a per-step decay of p.** This is a *constitutive*
+    relation evaluated fresh from the persistent ``(rho, u)`` state every
+    step — NOT a forward-Euler decay applied to the diagnostic pressure.
+    Decaying ``p`` in place does not accumulate: the next step's
+    ``pressure_from_density`` recomputes ``p`` from ``rho``, so the increment
+    survives only one step (an O(dt^2) effect → ~zero bulk decay). The
+    absorption term here is driven by the velocity divergence
+    :math:`\rho_0\nabla\!\cdot\!\mathbf u = -\partial_t\rho`, which supplies
+    the :math:`\partial/\partial t` of the Treeby-Cox loss operator and feeds
+    the loss back into the persistent state; the dispersion term acts on
+    :math:`\rho`. The factor of 2 in :math:`\tau,\eta` is the standard
+    "loss in the equation of state only" convention, making a homogeneous
+    plane wave decay at exactly :math:`\alpha(\omega)=\alpha_0\omega^y` per
+    unit length.
 
-    The two forms agree on dispersionless plane-wave decay rate; they
-    differ in the spatial coupling for heterogeneous c.
+    The :math:`(-\nabla^2)^{(y-2)/2}` operator (``|k|^{y-2}``) is singular at
+    ``k=0`` for ``y<2``; that DC component is zeroed, matching k-Wave.
 
-    No-ops if ``medium.attenuation`` is zero or unset.
+    Reduces exactly to the lossless ``c0**2 * sum(rho)`` EoS when
+    ``medium.attenuation`` is zero or unset.
 
     Args:
-      p: pressure field (FourierSeries, single-channel).
-      medium: medium with ``attenuation``, ``sound_speed``, ``alpha_power``.
-      dt: time step (seconds).
+      rho: acoustic density state (multi-component FourierSeries).
+      u: particle-velocity state (used for the divergence rate term).
+      medium: medium with ``sound_speed``, ``density``, ``attenuation``,
+        ``alpha_power``.
+      c_ref, dt, params: k-space operator parameters, forwarded to
+        ``mass_conservation_rhs`` to obtain the velocity divergence.
 
     Returns:
-      Updated pressure field with the per-step absorption increment.
+      Pressure field (single-component FourierSeries).
     """
+    rho_sum = sum_over_dims(rho)
+    c0 = medium.sound_speed
     if not _has_attenuation(medium):
-        return p
+        return (c0 ** 2) * rho_sum
 
+    domain = rho.domain
     y = float(medium.alpha_power)
-    domain = p.domain
-    p_arr = p.params[..., 0]
 
-    c = medium.sound_speed
-    c_arr = c.params[..., 0] if isinstance(c, Field) else jnp.full(domain.N, float(c))
+    c_arr = (
+        c0.params[..., 0] if isinstance(c0, Field) else jnp.full(domain.N, float(c0))
+    )
 
     alpha = medium.attenuation
     a_db = (
@@ -357,31 +373,40 @@ def apply_absorption_fourier(
         if isinstance(alpha, Field)
         else jnp.full(domain.N, float(alpha))
     )
-
-    # α₀ = α(ω) / ω^y, with α(ω) the spatial-decay coefficient in Np/m.
-    # Convert dB/cm/MHz^y → Np·m⁻¹·(rad/s)⁻ʸ.  k-Wave / j-Wave convention.
+    # dB/cm/MHz^y → Np·m⁻¹·(rad/s)⁻ʸ  (k-Wave db2neper convention).
     NP_PER_DB_PER_M = 100.0 / 8.685889638
     omega_ref = 2.0 * jnp.pi * 1.0e6  # rad/s at 1 MHz
     alpha_0 = a_db * NP_PER_DB_PER_M / (omega_ref ** y)
 
-    # Per-time absorption coefficient = c · α(ω) when ω = c|k|.
-    # In real space this is α₀ · c^(y+1) · (-∇²)^(y/2).
-    decay_prefactor = alpha_0 * (c_arr ** (y + 1.0))
+    tau = -2.0 * alpha_0 * (c_arr ** (y - 1.0))
+    eta = 2.0 * alpha_0 * (c_arr ** y) * jnp.tan(jnp.pi * y / 2.0)
 
-    # Fractional Laplacian (-∇²)^(y/2) via the full FFT.
+    # rho0 * div(u) = -(mass-conservation RHS with no source), summed over dims.
+    # This is -∂ρ/∂t, the rate that supplies the ∂/∂t of the loss operator.
+    mr = mass_conservation_rhs(rho, u, 0.0, medium, c_ref=c_ref, dt=dt, params=params)
+    rho0_div_u = -sum_over_dims(mr).params[..., 0]
+    rho_sum_arr = rho_sum.params[..., 0]
+
+    # Fractional Laplacians (-∇²)^(p/2) → |k|^p, with the k=0 singularity zeroed.
     k_vec = [
-        jnp.fft.fftfreq(n, dx) * 2.0 * jnp.pi
-        for n, dx in zip(domain.N, domain.dx)
+        jnp.fft.fftfreq(n, dx) * 2.0 * jnp.pi for n, dx in zip(domain.N, domain.dx)
     ]
     K = jnp.stack(jnp.meshgrid(*k_vec, indexing="ij"))
     k_mag = jnp.sqrt(jnp.sum(K ** 2, axis=0))
+    nabla1 = jnp.where(k_mag == 0, 0.0, k_mag ** (y - 2.0))  # absorption operator
+    nabla2 = jnp.where(k_mag == 0, 0.0, k_mag ** (y - 1.0))  # dispersion operator
 
-    Fp = jnp.fft.fftn(p_arr)
-    fract_lap = jnp.real(jnp.fft.ifftn(Fp * (k_mag ** y)))
+    absorb = tau * jnp.real(jnp.fft.ifftn(jnp.fft.fftn(rho0_div_u) * nabla1))
+    disp = eta * jnp.real(jnp.fft.ifftn(jnp.fft.fftn(rho_sum_arr) * nabla2))
 
-    delta_p = -dt * decay_prefactor * fract_lap
-    new_arr = (p_arr + delta_p)[..., jnp.newaxis]
-    return p.replace_params(new_arr)
+    # Absorption-only mode (mirrors k-Wave's alpha_mode="no_dispersion"): drop the
+    # Kramers-Kronig phase-velocity correction, keep the power-law amplitude loss.
+    import os as _os
+    if _os.environ.get("JWAVE_ABSORPTION_ONLY"):
+        disp = 0.0
+
+    p_arr = (c_arr ** 2) * (rho_sum_arr + absorb - disp)
+    return rho_sum.replace_params(p_arr[..., jnp.newaxis])
 
 
 @operator
@@ -739,9 +764,13 @@ def simulate_wave_propagation(
                                      params=params["fourier"])
         rho = pml_rho * (pml_rho * rho + dt * drho)
 
-        p = pressure_from_density(rho, medium)
-        # Treeby-Cox 2010 power-law absorption (no-op if attenuation==0)
-        p = apply_absorption_fourier(p, medium, dt)
+        # Treeby-Cox power-law absorbing equation of state (reduces to the
+        # lossless c0**2*sum(rho) when attenuation==0). The loss is folded into
+        # the constitutive p(rho,u) relation each step rather than decaying the
+        # diagnostic pressure in place — the latter never accumulates because
+        # pressure_from_density recomputes p from rho on the following step.
+        p = absorbing_pressure_from_density(
+            rho, u, medium, c_ref=c_ref, dt=dt, params=params["fourier"])
         return [p, u, rho], sensors(p, u, rho)
 
     # Define the scanning function according to the checkpoint type
