@@ -336,7 +336,10 @@ def _anisotropic_absorption(medium, rho0_div_u, c_arr, domain, y):
     k_mag = jnp.sqrt(kmag2)
     nabla1 = jnp.where(k_mag > 0, k_mag ** (y - 2.0), 0.0)           # |k|^{y-2} (stable)
     tau = -2.0 * c_arr ** (y - 1.0)
-    return tau * dir_alpha * jnp.real(jnp.fft.ifftn(nabla1 * jnp.fft.fftn(rho0_div_u)))
+    # dir_alpha and nabla1 are both k-space multipliers: apply them TOGETHER inside
+    # the transform. (Applying dir_alpha to the spatial field instead scrambles the
+    # per-wavevector directionality into a spatial mask that averages to trace(D)/n.)
+    return tau * jnp.real(jnp.fft.ifftn(dir_alpha * nabla1 * jnp.fft.fftn(rho0_div_u)))
 
 
 def absorbing_pressure_from_density(
