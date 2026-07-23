@@ -330,8 +330,11 @@ def _anisotropic_absorption(medium, rho0_div_u, c_arr, domain, y):
     # dB/cm/MHz^y -> Np/m/(rad/s)^y, matching the isotropic conversion.
     NP_PER_DB_PER_M = 100.0 / 8.685889638
     omega_ref = 2.0 * jnp.pi * 1.0e6
-    dir_alpha = jnp.where(kmag2 > 0, num / kmag2, 0.0) * NP_PER_DB_PER_M / (omega_ref ** y)
-    nabla1 = jnp.where(kmag2 > 0, kmag2 ** ((y - 2.0) / 2.0), 0.0)   # |k|^{y-2} (stable)
+    # angular factor k_hat^T D k_hat (num->0 like kmag2 at k=0; eps avoids 0/0 and
+    # the jnp.where NaN-gradient trap).
+    dir_alpha = num / (kmag2 + 1e-30) * NP_PER_DB_PER_M / (omega_ref ** y)
+    k_mag = jnp.sqrt(kmag2)
+    nabla1 = jnp.where(k_mag > 0, k_mag ** (y - 2.0), 0.0)           # |k|^{y-2} (stable)
     tau = -2.0 * c_arr ** (y - 1.0)
     return tau * dir_alpha * jnp.real(jnp.fft.ifftn(nabla1 * jnp.fft.fftn(rho0_div_u)))
 
