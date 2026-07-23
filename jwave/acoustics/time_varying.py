@@ -306,40 +306,42 @@ def _anisotropic_absorption(medium, rho0_div_u, c_arr, domain, y):
 
     The tensor is packed ``(*N, n_comp)`` [diagonals then upper off-diagonals]
     with eigenvalues in the SAME dB/cm/MHz^y units as ``medium.attenuation``.
-    The direction factor is built from the mean tensor (a *homogeneous-anisotropy*
-    approximation — a global k-space multiplier is stable; a per-voxel-varying
-    fibre orientation instead needs the anisotropic *relaxation* form, which uses
-    local ODEs and avoids k-space stiffness. The naive per-voxel ``d_i d_j``
-    (``|k|^2``) operator is numerically unstable and is NOT used.). Returns
-    ``0.0`` when no tensor is set.
+    **Spatially-varying** anisotropy (per-voxel fibre orientation) is supported:
+    the tensor is contracted locally after the transform, and stability is kept by
+    pairing each directional ``k_i k_j`` with the fractional ``|k|^{y-4}`` (net
+    ``~|k|^{y-2}``, which decays for tissue y~1.1) — the raw ``d_i d_j`` (``|k|^2``)
+    operator is unstable and is NOT used. Returns ``0.0`` when no tensor is set.
     """
     D = medium.attenuation_tensor
     if D is None:
         return 0.0
     D = jnp.asarray(D)
     ndim = len(domain.N)
-    Dm = D.reshape(-1, D.shape[-1]).mean(0)                 # mean tensor components
     k_vec = [jnp.fft.fftfreq(n, dx) * 2.0 * jnp.pi for n, dx in zip(domain.N, domain.dx)]
     K = jnp.meshgrid(*k_vec, indexing="ij")
-    kmag2 = sum(k ** 2 for k in K)
-    num = sum(Dm[i] * K[i] ** 2 for i in range(ndim))       # k^T D k
+    k_mag = jnp.sqrt(sum(k ** 2 for k in K))
+    # k^T D k * |k|^{y-2} = sum_ij D_ij * (k_i k_j |k|^{y-4}). Each k-space operator
+    # k_i k_j |k|^{y-4} has magnitude ~|k|^{y-2}, which DECAYS with k for tissue
+    # y~1.1 (stable, unlike the raw d_i d_j = |k|^2). D_ij is contracted LOCALLY
+    # (per voxel) after the transform, so the attenuation tensor may vary in space
+    # (per-voxel fibre orientation) while staying stable. Reduces exactly to the
+    # homogeneous k^T D k / |k|^2 * |k|^{y-2} form for a uniform tensor.
+    frac = jnp.where(k_mag > 0, k_mag ** (y - 4.0), 0.0)
+    F = jnp.fft.fftn(rho0_div_u)
+
+    def deriv(kfac):                                        # ifft(k_i k_j |k|^{y-4} F)
+        return jnp.real(jnp.fft.ifftn(kfac * frac * F))
+
+    acc = sum(D[..., i] * deriv(K[i] ** 2) for i in range(ndim))    # diagonal
     off = ndim
     for i in range(ndim):
         for j in range(i + 1, ndim):
-            num = num + 2.0 * Dm[off] * K[i] * K[j]; off += 1
-    # dB/cm/MHz^y -> Np/m/(rad/s)^y, matching the isotropic conversion.
+            acc = acc + 2.0 * D[..., off] * deriv(K[i] * K[j])      # off-diagonal
+            off += 1
     NP_PER_DB_PER_M = 100.0 / 8.685889638
     omega_ref = 2.0 * jnp.pi * 1.0e6
-    # angular factor k_hat^T D k_hat (num->0 like kmag2 at k=0; eps avoids 0/0 and
-    # the jnp.where NaN-gradient trap).
-    dir_alpha = num / (kmag2 + 1e-30) * NP_PER_DB_PER_M / (omega_ref ** y)
-    k_mag = jnp.sqrt(kmag2)
-    nabla1 = jnp.where(k_mag > 0, k_mag ** (y - 2.0), 0.0)           # |k|^{y-2} (stable)
     tau = -2.0 * c_arr ** (y - 1.0)
-    # dir_alpha and nabla1 are both k-space multipliers: apply them TOGETHER inside
-    # the transform. (Applying dir_alpha to the spatial field instead scrambles the
-    # per-wavevector directionality into a spatial mask that averages to trace(D)/n.)
-    return tau * jnp.real(jnp.fft.ifftn(dir_alpha * nabla1 * jnp.fft.fftn(rho0_div_u)))
+    return tau * (NP_PER_DB_PER_M / (omega_ref ** y)) * acc
 
 
 def absorbing_pressure_from_density(
