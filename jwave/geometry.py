@@ -15,7 +15,7 @@
 
 import math
 from dataclasses import dataclass
-from typing import List, Tuple, Union
+from typing import List, Optional, Tuple, Union
 
 import equinox as eqx
 import numpy as np
@@ -54,6 +54,14 @@ class Medium(Module):
     attenuation: Union[Array, Field, float]
     pml_size: float = eqx.field(default=20.0, static=True)
     alpha_power: float = eqx.field(default=2.0, static=True)
+    # Optional ANISOTROPIC attenuation: a per-voxel symmetric attenuation tensor
+    # D(x), packed as an array of shape ``(*domain.N, n_comp)`` with the diagonal
+    # components first then the upper off-diagonals — 2-D: [Dxx, Dyy, Dxy];
+    # 3-D: [Dxx, Dyy, Dzz, Dxy, Dxz, Dyz]. When set, a directional (Stokes-like)
+    # loss ``sum_ij D_ij d_i d_j`` is added to the absorbing equation of state,
+    # giving attenuation that depends on propagation angle relative to the tensor
+    # eigenvectors (e.g. fibre orientation). ``None`` = isotropic (unchanged).
+    attenuation_tensor: Optional[Array] = None
 
     def __init__(self,
                  domain: Domain,
@@ -61,8 +69,10 @@ class Medium(Module):
                  density: Union[Array, Field, float] = 1.0,
                  attenuation: Union[Array, Field, float] = 1.0,
                  pml_size: float = 20.0,
-                 alpha_power: float = 2.0):
+                 alpha_power: float = 2.0,
+                 attenuation_tensor: Optional[Array] = None):
         self.domain = domain
+        self.attenuation_tensor = attenuation_tensor
 
         # Check if any input is an Array and none are subclasses of Field
         inputs_are_arrays = [

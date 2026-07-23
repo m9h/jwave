@@ -294,6 +294,48 @@ def _has_attenuation(medium: Medium) -> bool:
         return True  # tracer / weird type — assume active
 
 
+def _anisotropic_absorption(medium, rho0_div_u, c_arr, domain, y):
+    r"""Directional power-law loss from ``medium.attenuation_tensor``.
+
+    Reuses the *stable* isotropic Treeby-Cox operator ``|k|^{y-2}`` (which
+    **decays** with k for tissue ``y~1.1``) and modulates it by the direction-
+    dependent attenuation ``alpha(theta_k) = k^T D k / |k|^2`` (the tensor
+    contracted with the propagation direction) — so a wave along the fibre
+    (low-eigenvalue axis) attenuates less than one across it, exactly the
+    ``a_par cos^2(theta-phi) + a_perp sin^2(theta-phi)`` model.
+
+    The tensor is packed ``(*N, n_comp)`` [diagonals then upper off-diagonals]
+    with eigenvalues in the SAME dB/cm/MHz^y units as ``medium.attenuation``.
+    The direction factor is built from the mean tensor (a *homogeneous-anisotropy*
+    approximation — a global k-space multiplier is stable; a per-voxel-varying
+    fibre orientation instead needs the anisotropic *relaxation* form, which uses
+    local ODEs and avoids k-space stiffness. The naive per-voxel ``d_i d_j``
+    (``|k|^2``) operator is numerically unstable and is NOT used.). Returns
+    ``0.0`` when no tensor is set.
+    """
+    D = medium.attenuation_tensor
+    if D is None:
+        return 0.0
+    D = jnp.asarray(D)
+    ndim = len(domain.N)
+    Dm = D.reshape(-1, D.shape[-1]).mean(0)                 # mean tensor components
+    k_vec = [jnp.fft.fftfreq(n, dx) * 2.0 * jnp.pi for n, dx in zip(domain.N, domain.dx)]
+    K = jnp.meshgrid(*k_vec, indexing="ij")
+    kmag2 = sum(k ** 2 for k in K)
+    num = sum(Dm[i] * K[i] ** 2 for i in range(ndim))       # k^T D k
+    off = ndim
+    for i in range(ndim):
+        for j in range(i + 1, ndim):
+            num = num + 2.0 * Dm[off] * K[i] * K[j]; off += 1
+    # dB/cm/MHz^y -> Np/m/(rad/s)^y, matching the isotropic conversion.
+    NP_PER_DB_PER_M = 100.0 / 8.685889638
+    omega_ref = 2.0 * jnp.pi * 1.0e6
+    dir_alpha = jnp.where(kmag2 > 0, num / kmag2, 0.0) * NP_PER_DB_PER_M / (omega_ref ** y)
+    nabla1 = jnp.where(kmag2 > 0, kmag2 ** ((y - 2.0) / 2.0), 0.0)   # |k|^{y-2} (stable)
+    tau = -2.0 * c_arr ** (y - 1.0)
+    return tau * dir_alpha * jnp.real(jnp.fft.ifftn(nabla1 * jnp.fft.fftn(rho0_div_u)))
+
+
 def absorbing_pressure_from_density(
     rho: FourierSeries,
     u: FourierSeries,
@@ -357,7 +399,7 @@ def absorbing_pressure_from_density(
     """
     rho_sum = sum_over_dims(rho)
     c0 = medium.sound_speed
-    if not _has_attenuation(medium):
+    if not _has_attenuation(medium) and medium.attenuation_tensor is None:
         return (c0 ** 2) * rho_sum
 
     domain = rho.domain
@@ -405,7 +447,9 @@ def absorbing_pressure_from_density(
     if _os.environ.get("JWAVE_ABSORPTION_ONLY"):
         disp = 0.0
 
-    p_arr = (c_arr ** 2) * (rho_sum_arr + absorb - disp)
+    # Anisotropic (directional) attenuation from the optional attenuation tensor.
+    absorb_aniso = _anisotropic_absorption(medium, rho0_div_u, c_arr, domain, y)
+    p_arr = (c_arr ** 2) * (rho_sum_arr + absorb + absorb_aniso - disp)
     return rho_sum.replace_params(p_arr[..., jnp.newaxis])
 
 
